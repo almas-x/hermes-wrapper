@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+
+set -o pipefail
+
+# Parse target (priority: HERMES_HOST > "hermes")
+TARGET="${HERMES_HOST:-hermes}"
+
+ssh_user=""
+ssh_pass=""
+ssh_host=""
+ssh_port=""
+
+if [[ "$TARGET" == *@* ]]; then
+  user_pass="${TARGET%%@*}"
+  host_port="${TARGET#*@}"
+
+  if [[ "$user_pass" == *:* ]]; then
+    ssh_user="${user_pass%%:*}"
+    ssh_pass="${user_pass#*:}"
+  else
+    ssh_user="$user_pass"
+  fi
+  TARGET="$host_port"
+fi
+
+if [[ "$TARGET" == *:* ]]; then
+  ssh_host="${TARGET%%:*}"
+  ssh_port="${TARGET#*:}"
+else
+  ssh_host="$TARGET"
+fi
+
+# Build ssh command
+ssh_cmd=()
+
+if [[ -n "$ssh_pass" ]]; then
+  if ! command -v sshpass >/dev/null 2>&1; then
+    echo "[!] Error: plaintext password auth requires sshpass. Install sshpass or use SSH key auth." >&2
+    exit 1
+  fi
+  ssh_cmd+=(sshpass -p "$ssh_pass")
+fi
+
+ssh_cmd+=(ssh)
+user_ssh_opts=()
+
+if [[ -n "${HERMES_SSH_OPTS:-}" ]]; then
+  # Simple whitespace splitting by design.
+  read -r -a user_ssh_opts <<<"$HERMES_SSH_OPTS"
+fi
+
+has_user_ssh_option() {
+  local key="$1"
+  local opt value option_key
+  local key_lower option_key_lower
+  local i
+
+  key_lower="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
+
+  for ((i = 0; i < ${#user_ssh_opts[@]}; i++)); do
+    opt="${user_ssh_opts[$i]}"
+    value=""
+
+    if [[ "$opt" == "-o" && $((i + 1)) -lt ${#user_ssh_opts[@]} ]]; then
+      value="${user_ssh_opts[$((i + 1))]}"
+    elif [[ "$opt" == -o* ]]; then
+      value="${opt#-o}"
+    fi
+
+    if [[ -n "$value" ]]; then
+      option_key="${value%%=*}"
+      option_key_lower="$(printf '%s' "$option_key" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$option_key_lower" == "$key_lower" ]]; then
+        return 0
+      fi
+    fi
+  done
+
+  return 1
+}
+
+# Disable PTY for completion; enable it only for interactive terminal sessions.
+is_completion=0
+is_interactive_tty=0
+for arg in "$@"; do
+  if [[ "$arg" == "__complete"* || "$arg" == "completion" ]]; then
+    is_completion=1
+    break
+  fi
+done
+
+if [[ -t 0 && -t 1 && $is_completion -eq 0 ]]; then
+  ssh_cmd+=("-t")
+  is_interactive_tty=1
+fi
+
+if [[ -n "$ssh_port" ]]; then
+  ssh_cmd+=("-p" "$ssh_port")
+fi
+ssh_cmd+=("-o" "LogLevel=ERROR" "-o" "WarnWeakCrypto=no" "-o" "ConnectTimeout=5")
+if [[ $is_interactive_tty -eq 1 ]]; then
+  if ! has_user_ssh_option "ServerAliveInterval"; then
+    ssh_cmd+=("-o" "ServerAliveInterval=30")
+  fi
+  if ! has_user_ssh_option "ServerAliveCountMax"; then
+    ssh_cmd+=("-o" "ServerAliveCountMax=4")
+  fi
+fi
+
+destination=""
+if [[ -n "$ssh_user" ]]; then
+  destination="${ssh_user}@${ssh_host}"
+else
+  destination="${ssh_host}"
+fi
+
+# Escape local args so the remote shell receives them safely.
+quote_args() {
+  local out=""
+  local arg
+  for arg in "$@"; do
+    out+=$(printf '%q' "$arg")
+    out+=" "
+  done
+  printf '%s' "${out% }"
+}
+
+# Normal execution
+quoted_args="$(quote_args "$@")"
+if [[ -n "$quoted_args" ]]; then
+  remote_cmd="hermes $quoted_args"
+else
+  remote_cmd="hermes"
+fi
+
+if [[ $is_interactive_tty -eq 1 ]]; then
+  remote_term="${HERMES_TERM:-}"
+  if [[ -z "$remote_term" && "${TERM:-}" == "xterm-ghostty" ]]; then
+    remote_term="xterm-256color"
+  fi
+  if [[ -n "$remote_term" ]]; then
+    remote_cmd="TERM=$(printf '%q' "$remote_term") $remote_cmd"
+  fi
+fi
+
+mode="command"
+need_check=0
+
+if [[ "$1" == "completion" && -n "$2" ]]; then
+  mode="completion"
+  need_check=1
+  run_cmd=("${ssh_cmd[@]}" "-o" "LogLevel=QUIET" "${user_ssh_opts[@]}" "$destination" "$remote_cmd")
+  completion_output="$("${run_cmd[@]}" 2>/dev/null)"
+  SSH_EXIT_CODE=$?
+elif [[ $is_interactive_tty -eq 1 ]]; then
+  mode="tty"
+  need_check=1
+  run_cmd=("${ssh_cmd[@]}" "-o" "LogLevel=QUIET" "${user_ssh_opts[@]}" "$destination" "$remote_cmd")
+  "${run_cmd[@]}"
+  SSH_EXIT_CODE=$?
+else
+  run_cmd=("${ssh_cmd[@]}" "${user_ssh_opts[@]}" "$destination" "$remote_cmd")
+  "${run_cmd[@]}"
+  SSH_EXIT_CODE=$?
+fi
+
+if [[ $need_check -eq 1 && $SSH_EXIT_CODE -eq 255 ]]; then
+  # Probe once without TTY; print diagnostics only when SSH itself still fails.
+  if ! SSH_CHECK_ERR="$("${ssh_cmd[@]}" -T -o LogLevel=ERROR -o ConnectTimeout=5 -o BatchMode=yes "${user_ssh_opts[@]}" "$destination" true 2>&1 >/dev/null)"; then
+    printf '%s\n' "$SSH_CHECK_ERR" >&2
+  fi
+fi
+
+if [[ $SSH_EXIT_CODE -ne 0 ]]; then
+  exit $SSH_EXIT_CODE
+fi
+
+if [[ "$mode" == "completion" ]]; then
+  if [[ "$2" == "zsh" ]]; then
+    # Normalize a zsh-specific completion pattern produced by remote hermes.
+    printf '%s\n' "$completion_output" |
+      tr -d '\r' |
+      perl -pe "s/'\(([^)]+)\)\{([^}]+)\}([^']+)'/'(\1)'{\2}'\3'/g"
+  else
+    printf '%s\n' "$completion_output" |
+      tr -d '\r'
+  fi
+fi
+
+exit 0
